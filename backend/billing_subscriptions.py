@@ -167,18 +167,35 @@ async def reconcile_order(order_id, *, force=True):
         subscription = {"tier": order["tier"], "period": order["period"], "status": "active", "order_id": order_id, "paid_at": paid_stamp, "expires_at": expiry}
         # A legacy paid order has no reliable activation timestamp. Keep it unknown.
         observed_at = utcnow()
-        if (order.get("status") != "paid" and order.get("activation") != "active"
-                and term_end(paid_at, order["period"]) > observed_at):
-            subscription["activated_at"] = stamp(observed_at)
+        record_activation = (order.get("status") != "paid" and order.get("activation") != "active"
+                             and term_end(paid_at, order["period"]) > observed_at)
         # Deterministic dates and an atomic timestamp/order comparison make retries
         # harmless and stop an older payment from overwriting a newer subscription.
+        changes = {"$set": {field: subscription}}
+        observation_field = f"subscription_activation_observations.{order['module']}"
+        if record_activation:
+            changes["$set"][f"{observation_field}.order_id"] = order_id
+            changes["$currentDate"] = {f"{observation_field}.activated_at": True}
         result = await db.users.update_one(
             {"id": order["owner_id"], "$or": [
                 {f"{field}.paid_at": {"$exists": False}},
                 {f"{field}.paid_at": {"$lt": paid_stamp}},
                 {f"{field}.paid_at": paid_stamp, f"{field}.order_id": {"$lt": order_id}},
-            ]}, {"$set": {field: subscription}},
+            ]}, changes,
         )
+        if result.matched_count and record_activation:
+            current = await db.users.find_one({"id": order["owner_id"], f"{field}.order_id": order_id})
+            if current:
+                observation = current.get("subscription_activation_observations", {}).get(order["module"], {})
+                if observation.get("order_id") == order_id and isinstance(observation.get("activated_at"), datetime):
+                    activated_at = observation["activated_at"]
+                    if activated_at.tzinfo is None:
+                        activated_at = activated_at.replace(tzinfo=timezone.utc)
+                    subscription["activated_at"] = stamp(activated_at)
+                    await db.users.update_one({"id": order["owner_id"], f"{field}.order_id": order_id},
+                                              {"$set": {f"{field}.activated_at": subscription["activated_at"]}})
+            else:
+                result = await db.users.update_one({"id": order["owner_id"], f"{field}.order_id": order_id}, {"$set": {field: subscription}})
         if not result.matched_count:
             # On retries preserve the original timestamp, including an unknown
             # timestamp on subscriptions created before this field existed.
@@ -186,8 +203,14 @@ async def reconcile_order(order_id, *, force=True):
             if current:
                 previous = current["subscriptions"][order["module"]]
                 subscription.pop("activated_at", None)
+                observation = current.get("subscription_activation_observations", {}).get(order["module"], {})
                 if previous.get("activated_at"):
                     subscription["activated_at"] = previous["activated_at"]
+                elif observation.get("order_id") == order_id and isinstance(observation.get("activated_at"), datetime):
+                    activated_at = observation["activated_at"]
+                    if activated_at.tzinfo is None:
+                        activated_at = activated_at.replace(tzinfo=timezone.utc)
+                    subscription["activated_at"] = stamp(activated_at)
                 result = await db.users.update_one(
                     {"id": order["owner_id"], f"{field}.order_id": order_id},
                     {"$set": {field: subscription}},
