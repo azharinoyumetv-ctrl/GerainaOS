@@ -111,6 +111,61 @@ def test_duplicate_notifications_and_status_refreshes_do_not_extend_subscription
     assert run(db.users.find_one({"id": OWNER}))["subscriptions"]["geraina"]["order_id"] == ORDER
 
 
+def test_activation_timestamp_is_recorded_once_and_returned(account, monkeypatch):
+    db, user = account
+    prepare(user)
+    monkeypatch.setattr(billing, "fetch_payment_status", AsyncMock(return_value=payment(at=NOW - timedelta(days=2))))
+    first = run(billing.reconcile_order(ORDER))
+    second = run(billing.reconcile_order(ORDER))
+    saved_order = run(db.subscription_orders.find_one({"_id": ORDER}))
+    saved_user = run(db.users.find_one({"id": OWNER}))
+    assert first["activated_at"] == second["activated_at"] == saved_order["activated_at"]
+    assert saved_user["subscriptions"]["geraina"]["activated_at"] == first["activated_at"]
+    assert datetime.fromisoformat(first["activated_at"]) > NOW - timedelta(days=1)
+
+
+def test_historical_order_does_not_invent_activation_time(account, monkeypatch):
+    db, user = account
+    prepare(user)
+    monkeypatch.setattr(billing, "fetch_payment_status", AsyncMock(return_value=payment()))
+    run(db.subscription_orders.update_one({"_id": ORDER}, {"$set": {"status": "paid", "activation": "active"}}))
+    result = run(billing.reconcile_order(ORDER))
+    assert result["activated_at"] is None
+    assert "activated_at" not in run(db.subscription_orders.find_one({"_id": ORDER}))
+
+
+def test_parallel_reconciliation_preserves_one_timestamp(account, monkeypatch):
+    db, user = account
+    prepare(user)
+    monkeypatch.setattr(billing, "fetch_payment_status", AsyncMock(return_value=payment()))
+
+    async def reconcile_together():
+        return await asyncio.gather(*(billing.reconcile_order(ORDER) for _ in range(5)))
+
+    results = run(reconcile_together())
+    assert len({result["activated_at"] for result in results}) == 1
+    assert results[0]["activated_at"] == run(db.subscription_orders.find_one({"_id": ORDER}))["activated_at"]
+
+
+def test_retry_recovers_timestamp_after_order_write_failure(account, monkeypatch):
+    db, user = account
+    prepare(user)
+    monkeypatch.setattr(billing, "fetch_payment_status", AsyncMock(return_value=payment()))
+    run(billing.reconcile_order(ORDER))
+    run(db.subscription_orders.update_one({"_id": ORDER}, {
+        "$set": {"status": "pending", "activation": "pending"}, "$unset": {"activated_at": ""},
+    }))
+    activated_at = run(db.users.find_one({"id": OWNER}))["subscriptions"]["geraina"]["activated_at"]
+    assert run(billing.reconcile_order(ORDER))["activated_at"] == activated_at
+
+
+def test_expired_payment_does_not_gain_activation_timestamp(account, monkeypatch):
+    db, user = account
+    prepare(user)
+    monkeypatch.setattr(billing, "fetch_payment_status", AsyncMock(return_value=payment(at=NOW - timedelta(days=90))))
+    assert run(billing.reconcile_order(ORDER))["activated_at"] is None
+
+
 @pytest.mark.parametrize("state", ["pending", "failed", "refunded"])
 def test_unpaid_or_reversed_order_cannot_activate(account, monkeypatch, state):
     db, user = account

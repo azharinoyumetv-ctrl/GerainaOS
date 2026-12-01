@@ -130,7 +130,8 @@ async def reconcile_order(order_id, *, force=True):
             {"$set": {"checked_at": stamp(utcnow())}},
         )
         if not claimed.matched_count:
-            return {"status": order["status"], "activation": order.get("activation", "pending")}
+            return {"status": order["status"], "activation": order.get("activation", "pending"),
+                    "activated_at": order.get("activated_at")}
     try:
         payment = await fetch_payment_status(order["receipt"])
     except (httpx.HTTPError, ValueError, TypeError):
@@ -164,15 +165,33 @@ async def reconcile_order(order_id, *, force=True):
             raise HTTPException(502, "Waktu pembayaran belum terverifikasi")
         paid_stamp, expiry = stamp(paid_at), stamp(term_end(paid_at, order["period"]))
         subscription = {"tier": order["tier"], "period": order["period"], "status": "active", "order_id": order_id, "paid_at": paid_stamp, "expires_at": expiry}
+        # A legacy paid order has no reliable activation timestamp. Keep it unknown.
+        observed_at = utcnow()
+        if (order.get("status") != "paid" and order.get("activation") != "active"
+                and term_end(paid_at, order["period"]) > observed_at):
+            subscription["activated_at"] = stamp(observed_at)
         # Deterministic dates and an atomic timestamp/order comparison make retries
         # harmless and stop an older payment from overwriting a newer subscription.
         result = await db.users.update_one(
             {"id": order["owner_id"], "$or": [
                 {f"{field}.paid_at": {"$exists": False}},
                 {f"{field}.paid_at": {"$lt": paid_stamp}},
-                {f"{field}.paid_at": paid_stamp, f"{field}.order_id": {"$lte": order_id}},
+                {f"{field}.paid_at": paid_stamp, f"{field}.order_id": {"$lt": order_id}},
             ]}, {"$set": {field: subscription}},
         )
+        if not result.matched_count:
+            # On retries preserve the original timestamp, including an unknown
+            # timestamp on subscriptions created before this field existed.
+            current = await db.users.find_one({"id": order["owner_id"], f"{field}.order_id": order_id})
+            if current:
+                previous = current["subscriptions"][order["module"]]
+                subscription.pop("activated_at", None)
+                if previous.get("activated_at"):
+                    subscription["activated_at"] = previous["activated_at"]
+                result = await db.users.update_one(
+                    {"id": order["owner_id"], f"{field}.order_id": order_id},
+                    {"$set": {field: subscription}},
+                )
         activation = "active" if result.matched_count else "superseded"
         if result.matched_count:
             store = await db.stores.update_one(
@@ -199,8 +218,12 @@ async def reconcile_order(order_id, *, force=True):
     update = {"status": state, "activation": activation, "expires_at": expiry, "checked_at": stamp(utcnow())}
     if state == "paid":
         update["paid_at"] = paid_stamp
+        if activation == "active" and subscription.get("activated_at"):
+            update["activated_at"] = subscription["activated_at"]
     await db.subscription_orders.update_one({"_id": order_id}, {"$set": update})
-    return {"status": state, "activation": activation, "tier": order["tier"], "expires_at": expiry}
+    saved = await db.subscription_orders.find_one({"_id": order_id})
+    return {"status": state, "activation": activation, "tier": order["tier"], "expires_at": expiry,
+            "activated_at": saved.get("activated_at")}
 
 
 async def reconcile_pending(user, module):
