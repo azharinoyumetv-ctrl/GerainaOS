@@ -18,6 +18,12 @@ test('failed lookup asks the owner to recover the referral at checkout',async()=
  global.fetch=jest.fn().mockRejectedValueOnce(new Error('offline'));
  await act(async()=>root.render(<Harness/>));let result;await act(async()=>{result=await referral.save()});expect(result).toBe(false);
 });
+test('the code field remains available when the initial lookup fails', async () => {
+  global.fetch = jest.fn().mockRejectedValueOnce(new Error('offline'));
+  await act(async () => root.render(<Harness showField />));
+  expect(host.textContent).toContain('Punya kode afiliasi?');
+  expect(host.querySelector('input[name="affiliate_code"]')).not.toBeNull();
+});
 test('no code after a successful lookup does not block the trial',async()=>{
  global.fetch=jest.fn().mockResolvedValueOnce(response({available:true,code:null}));
  await act(async()=>root.render(<Harness/>));let result;await act(async()=>{result=await referral.save()});expect(result).toBe(true);expect(fetch).toHaveBeenCalledTimes(1);
@@ -58,6 +64,14 @@ test('a linked Android code is reviewed before signup and saved with the owner s
     Authorization: 'Bearer signed-in-owner-token',
     'X-Affiliate-Code': 'PROMOTE01',
   });
+});
+
+test('a new link opened on registration replaces the previous linked code', async () => {
+  global.fetch = jest.fn().mockResolvedValue(response({ available: true, code: null }));
+  await act(async () => root.render(<Harness search="?affiliate=FIRSTCODE" showField />));
+  expect(host.querySelector('input[name="affiliate_code"]').value).toBe('FIRSTCODE');
+  await act(async () => root.render(<Harness search="?affiliate=SECONDCODE" showField />));
+  expect(host.querySelector('input[name="affiliate_code"]').value).toBe('SECONDCODE');
 });
 
 test('an Android handoff preserves the validated browser code with a web fallback', async () => {
