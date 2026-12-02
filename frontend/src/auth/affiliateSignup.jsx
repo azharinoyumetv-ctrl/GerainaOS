@@ -18,6 +18,9 @@ export function useAffiliateSignup(product, linkedCode = "") {
   const [code, setCode] = useState(linkedCode);
   const enteredCode = code.trim().toUpperCase();
   useEffect(() => {
+    setCode(linkedCode);
+  }, [linkedCode]);
+  useEffect(() => {
     const request = new AbortController();
     fetch(url, { signal: request.signal })
       .then(response => {
@@ -71,7 +74,7 @@ export function useAffiliateSignup(product, linkedCode = "") {
 
 export function AffiliateSignupField({ referral, androidProduct }) {
   const id = useId();
-  if (!referral.offer?.available && !referral.linkedCode) return null;
+  if (!referral.offer?.available && !referral.offer?.unknown && !referral.linkedCode) return null;
   if (referral.offer?.code && !referral.linkedCode) {
     const code = referral.offer.code;
     const canOpenApp = ["geraina", "dapuros"].includes(androidProduct) && /Android/i.test(navigator.userAgent)
